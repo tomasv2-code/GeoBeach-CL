@@ -1,6 +1,6 @@
 // Matriz de confusión
 
-var STAGE = 3; // 1: Extracción de muestras, 2: Validación y Métricas, 3: Mapeo Nacional y Vectorización Avanzada
+var STAGE = 3; // 1: Extracción de muestras, 2: Validación y Métricas, 3: Mapeo Nacional y Vectorización
 
 var PROJECT_ID = 'user';
 var ASSET_PLAYAS = 'projects/' + PROJECT_ID + '/assets/PLAYAS';
