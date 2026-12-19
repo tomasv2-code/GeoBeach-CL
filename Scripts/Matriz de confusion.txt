@@ -1,0 +1,263 @@
+// Matriz de confusión
+
+var STAGE = 3; // 1: Extracción de muestras, 2: Validación y Métricas, 3: Mapeo Nacional y Vectorización Avanzada
+
+var PROJECT_ID = 'user';
+var ASSET_PLAYAS = 'projects/' + PROJECT_ID + '/assets/PLAYAS';
+var ASSET_NOPLAYAS = 'projects/' + PROJECT_ID + '/assets/NOPLAYAS';
+var ASSET_MUESTRA_PREFIX = 'projects/' + PROJECT_ID + '/assets/Sample';
+var DRIVE_FOLDER = 'Outputs';
+
+// Parámetros físicos y de escala
+var MIN_BEACH_LENGTH = 1000;      
+var PROCESSING_SCALE = 20;        
+var VECTORIZE_SCALE = 30;         
+var MAX_COASTAL_ELEVATION = 45;   
+var TRAIN_FRACTION = 0.70;        
+var RANDOM_SEED = 42;             
+
+// Bandas e índices predictores 
+var BANDS = [
+  'B2', 'B3', 'B4', 'B8', 'B11', 'B12', 
+  'NDWI', 'MNDWI', 'NDVI', 'NDSI', 'NDBI', 'BRIGHTNESS', 'SAND_INDEX', 'ROCK_INDEX'
+];
+
+// Macro-regiones 
+var regions = [
+  {name: 'Norte',        bounds: ee.Geometry.Rectangle([-71.5, -26.0, -68.0, -17.0])},
+  {name: 'Centro_Norte', bounds: ee.Geometry.Rectangle([-72.5, -33.0, -70.0, -26.0])},
+  {name: 'Centro',       bounds: ee.Geometry.Rectangle([-73.8, -38.0, -71.0, -33.0])},
+  {name: 'Centro_Sur',   bounds: ee.Geometry.Rectangle([-74.5, -43.0, -72.0, -38.0])},
+  {name: 'Sur',          bounds: ee.Geometry.Rectangle(-76.0, -50.0, -72.0, -43.0)},
+  {name: 'Austral',      bounds: ee.Geometry.Rectangle(-76.0, -56.5, -66.0, -50.0)}
+];
+
+// Carga de datos de referencia
+var playasTraining = ee.FeatureCollection(ASSET_PLAYAS).map(function(f) { return f.set('class', 1); });
+var noPlayasTraining = ee.FeatureCollection(ASSET_NOPLAYAS).map(function(f) { return f.set('class', 0); });
+var trainingData = playasTraining.merge(noPlayasTraining);
+
+// Preprocesamiento: Enmascaramiento de nubes, cirros y sombras
+function maskCloudsS2(image) {
+  var qa = image.select('QA60');
+  var scl = image.select('SCL');
+  var cloudBitMask = 1 << 10;
+  var cirrusBitMask = 1 << 11;
+  var mask = qa.bitwiseAnd(cloudBitMask).eq(0)
+    .and(qa.bitwiseAnd(cirrusBitMask).eq(0))
+    .and(scl.neq(3)) // Sombra de nubes
+    .and(scl.neq(8)) // Nubes media probabilidad
+    .and(scl.neq(9)) // Nubes alta probabilidad
+    .and(scl.neq(10)); // Nieve/hielo persistente
+  
+  return image.updateMask(mask).divide(10000)
+    .select(['B2', 'B3', 'B4', 'B8', 'B11', 'B12'])
+    .copyProperties(image, ['system:time_start']);
+}
+
+// Cálculo de índices espectrales avanzados (Incluyendo NDBI para todo Chile - Alternativa 1)
+function addIndices(image) {
+  var ndwi = image.normalizedDifference(['B3', 'B8']).rename('NDWI');
+  var mndwi = image.normalizedDifference(['B3', 'B11']).rename('MNDWI');
+  var ndvi = image.normalizedDifference(['B8', 'B4']).rename('NDVI');
+  var ndsi = image.normalizedDifference(['B3', 'B11']).rename('NDSI'); // Nieve austral vs arena
+  var ndbi = image.normalizedDifference(['B11', 'B8']).rename('NDBI'); // NDBI nacional (Alt. 1)
+  var brightness = image.select(['B2', 'B3', 'B4']).reduce(ee.Reducer.mean()).rename('BRIGHTNESS');
+  var sandIndex = image.select('B3').divide(image.select('B4').add(0.001)).rename('SAND_INDEX');
+  var rockIndex = image.select('B12').divide(image.select('B11').add(0.001)).rename('ROCK_INDEX');
+  
+  return image.addBands([ndwi, mndwi, ndvi, ndsi, ndbi, brightness, sandIndex, rockIndex]);
+}
+
+// Compuesto temporal bienal mediano
+function createComposite(bounds) {
+  return ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+    .filterBounds(bounds)
+    .filterDate('2022-01-01', '2023-12-31')
+    .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 35))
+    .map(maskCloudsS2)
+    .map(addIndices)
+    .median()
+    .clip(bounds);
+}
+
+// Detección de zona costera raster con supresión de áreas urbanas/suelo desnudo (Alternativa 1)
+function detectCoastalZoneRaster(composite) {
+  var mndwi = composite.select('MNDWI');
+  var ndsi = composite.select('NDSI');
+  var ndbi = composite.select('NDBI');
+  
+  var water = mndwi.gt(0.05).focalMode({radius: 2, kernelType: 'circle'});
+  var coastline = water.focalMax({radius: 2})
+    .subtract(water.focalMin({radius: 2}))
+    .gt(0);
+  
+  var dem = ee.Image('USGS/GMTED2010_FULL').select('med');
+  var lowElevationMask = dem.lt(MAX_COASTAL_ELEVATION).and(dem.gt(-15));
+  var noSnowMask = ndsi.lt(0.35);
+  var noUrbanBareSoilMask = ndbi.lt(0.25); 
+  
+  return coastline.and(lowElevationMask).and(noSnowMask).and(noUrbanBareSoilMask).rename('coastline');
+}
+
+// =========================================================================================
+// ETAPA 1: EXTRACCIÓN DE FIRMAS ESPECTRALES POR MACRO-REGIÓN
+// =========================================================================================
+if (STAGE === 1) {
+  print(' ETAPA 1: Extracción de muestras estratificadas');
+  
+  regions.forEach(function(region) {
+    var regionPolys = trainingData.filterBounds(region.bounds);
+    var composite = createComposite(region.bounds);
+    
+    var classBand = ee.Image().byte()
+      .paint({featureCollection: regionPolys, color: 'class'})
+      .rename('class');
+    
+    var sampleImage = composite.select(BANDS).addBands(classBand);
+    var samples = sampleImage.stratifiedSample({
+      numPoints: 700,
+      classBand: 'class',
+      region: regionPolys.geometry(),
+      scale: PROCESSING_SCALE,
+      tileScale: 8,
+      dropNulls: true,
+      geometries: true,
+      seed: RANDOM_SEED
+    }).map(function(f) {
+      return f.set('region', region.name);
+    });
+    
+    Export.table.toAsset({
+      collection: samples,
+      description: 'Stage1_Sample_' + region.name,
+      assetId: ASSET_MUESTRA_PREFIX + region.name
+    });
+  });
+  
+  print(' Ejecuta las tareas "Tasks". Cuando terminen, cambia a STAGE = 2.');
+}
+
+// =========================================================================================
+// ETAPA 2: ENTRENAMIENTO Y VALIDACIÓN ESTADÍSTICA
+// =========================================================================================
+if (STAGE === 2) {
+  print('ETAPA 2: Validación Estadística y Métricas de Clasificación...');
+  
+  var allSamples = ee.FeatureCollection(regions.map(function(r) {
+    return ee.FeatureCollection(ASSET_MUESTRA_PREFIX + r.name);
+  })).flatten();
+  
+  var withRandom = allSamples.randomColumn('rand', RANDOM_SEED);
+  var trainSet = withRandom.filter(ee.Filter.lt('rand', TRAIN_FRACTION));
+  var testSet  = withRandom.filter(ee.Filter.gte('rand', TRAIN_FRACTION));
+  
+  var classifier = ee.Classifier.smileRandomForest({
+    numberOfTrees: 100,
+    variablesPerSplit: null,
+    minLeafPopulation: 1,
+    bagFraction: 0.5,
+    seed: RANDOM_SEED
+  }).train({
+    features: trainSet,
+    classProperty: 'class',
+    inputProperties: BANDS
+  });
+  
+  var testClassified = testSet.classify(classifier);
+  var errMatrix = testClassified.errorMatrix('class', 'classification');
+  
+  print('--- RESULTADOS DE VALIDACIÓN ---');
+  print('Matriz de Confusión Global:', errMatrix.array());
+  print('Exactitud Global (OA):', errMatrix.accuracy());
+  print('Índice Kappa:', errMatrix.kappa());
+  
+  // Importancia de Variables (Gini) incluyendo NDBI
+  var explanation = classifier.explain();
+  print('Importancia Relativa de Variables (Gini):', explanation.get('importance'));
+}
+
+// =========================================================================================
+// ETAPA 3: MAPEO 
+// =========================================================================================
+if (STAGE === 3) {
+  print('ETAPA 3: Ejecutando mapeo nacional con filtrado morfométrico ');
+  
+  var allSamples = ee.FeatureCollection(regions.map(function(r) {
+    return ee.FeatureCollection(ASSET_MUESTRA_PREFIX + r.name);
+  })).flatten();
+  
+  var trainSet = allSamples.randomColumn('rand', RANDOM_SEED)
+    .filter(ee.Filter.lt('rand', TRAIN_FRACTION));
+  
+  var classifier = ee.Classifier.smileRandomForest({
+    numberOfTrees: 100,
+    variablesPerSplit: null,
+    minLeafPopulation: 1,
+    bagFraction: 0.5,
+    seed: RANDOM_SEED
+  }).train({
+    features: trainSet,
+    classProperty: 'class',
+    inputProperties: BANDS
+  });
+  
+  regions.forEach(function(regionObj) {
+    var bounds = regionObj.bounds;
+    var composite = createComposite(bounds);
+    var coastalMask = detectCoastalZoneRaster(composite);
+    var maskedComposite = composite.updateMask(coastalMask);
+    
+    var classified = maskedComposite.classify(classifier);
+    
+    var beachAreas = classified.eq(1)
+      .unmask(0)
+      .and(coastalMask)
+      .focalMode({radius: 1, kernelType: 'circle'})
+      .selfMask();
+    
+    var beachVectors = beachAreas.reduceToVectors({
+      geometry: bounds,
+      scale: VECTORIZE_SCALE,
+      geometryType: 'polygon',
+      eightConnected: false,
+      maxPixels: 1e10,
+      bestEffort: false,
+      tileScale: 8
+    });
+    
+    // Filtrado morfométrico 
+    var filteredBeaches = beachVectors.map(function(beach) {
+      var geom = beach.geometry();
+      var area = geom.area({maxError: 10});
+      var perimeter = geom.perimeter({maxError: 10});
+      var coastalLength = perimeter.divide(2);
+      var centroid = geom.centroid({maxError: 10}).coordinates();
+      
+     
+      var compactness = perimeter.multiply(perimeter).divide(area.add(1));
+      
+      return beach.set({
+        'region': regionObj.name,
+        'area_m2': area,
+        'perim_m': perimeter,
+        'length_m': coastalLength,
+        'compactness': compactness,
+        'lon_cent': centroid.get(0),
+        'lat_cent': centroid.get(1)
+      });
+    }).filter(ee.Filter.gte('length_m', MIN_BEACH_LENGTH))
+      .filter(ee.Filter.gte('area_m2', 5000))     // Filtro de área mínima (0.5 ha)
+      .filter(ee.Filter.gte('compactness', 20));   // Filtro de elongación típica de playa
+    
+    Export.table.toDrive({
+      collection: filteredBeaches,
+      description: 'GeoBeachCL_v3_Advanced_' + regionObj.name,
+      fileFormat: 'SHP',
+      folder: DRIVE_FOLDER,
+      selectors: ['region', 'area_m2', 'perim_m', 'length_m', 'compactness', 'lon_cent', 'lat_cent']
+    });
+  });
+  
+  print(' Tareas de exportación configuradas correctamente.');
+}

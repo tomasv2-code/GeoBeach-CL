@@ -1,0 +1,259 @@
+// ===== CONFIGURACIÓN GLOBAL =====
+var CHILE_BOUNDS = ee.Geometry.Rectangle([-76, -17, -66, -56]);
+var GRID_SIZE_KM = 25; // Tamaño optimizado para capacidades de GEE
+var MIN_BEACH_LENGTH = 1000; // Longitud mínima de playa en metros
+var PROCESSING_SCALE = 20; // Escala de procesamiento en metros
+
+// ===== CARGAR DATOS DE ENTRENAMIENTO =====
+// Necesitarás crear estos assets con puntos de entrenamiento
+var playasTraining = ee.FeatureCollection('projects/user/assets/playas')
+  .map(function(feature) {
+    return feature.set('class', 1); // Clase 1: Playa
+  });
+
+var noPlayasTraining = ee.FeatureCollection('projects/user/assets/noplayas')
+  .map(function(feature) {
+    return feature.set('class', 0); // Clase 0: No Playa
+  });
+
+// Combinar datos de entrenamiento
+var trainingData = playasTraining.merge(noPlayasTraining);
+print('Datos de entrenamiento cargados:', trainingData.size());
+
+// ===== FUNCIONES OPTIMIZADAS =====
+
+// Función mejorada de enmascaramiento de nubes
+function maskClouds(image) {
+  var qa = image.select('QA60');
+
+  // Bits 10 y 11 son nubes y cirros
+  var cloudBitMask = 1 << 10;
+  var cirrusBitMask = 1 << 11;
+
+  // Crear máscara
+  var mask = qa.bitwiseAnd(cloudBitMask).eq(0)
+    .and(qa.bitwiseAnd(cirrusBitMask).eq(0));
+
+  return image.updateMask(mask).divide(10000)
+    .select(['B2', 'B3', 'B4', 'B8', 'B11', 'B12'])
+    .copyProperties(image, ['system:time_start']);
+}
+
+// Función para añadir índices espectrales
+function addIndices(image) {
+  // NDWI - Detección de agua
+  var ndwi = image.normalizedDifference(['B3', 'B8']).rename('NDWI');
+
+  // MNDWI - Mejor para distinguir agua de suelo desnudo
+  var mndwi = image.normalizedDifference(['B3', 'B11']).rename('MNDWI');
+
+  // NDVI - Vegetación
+  var ndvi = image.normalizedDifference(['B8', 'B4']).rename('NDVI');
+
+  // Brightness Index - Para detectar arena clara
+  var brightness = image.select(['B2', 'B3', 'B4']).reduce(ee.Reducer.mean()).rename('BRIGHTNESS');
+
+  // Sand Index - Relación de bandas para arena
+  var sandIndex = image.select('B3').divide(image.select('B4')).rename('SAND_INDEX');
+
+  return image.addBands([ndwi, mndwi, ndvi, brightness, sandIndex]);
+}
+
+// Función para crear compuesto temporal
+function createComposite(bounds, startDate, endDate) {
+  var collection = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+    .filterBounds(bounds)
+    .filterDate(startDate, endDate)
+    .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 30))
+    .map(maskClouds)
+    .map(addIndices);
+
+  // Crear compuesto mediano (más robusto que mean)
+  var composite = collection.median();
+
+  return composite.clip(bounds);
+}
+
+// Función para entrenar clasificador
+function trainClassifier(composite, training) {
+  var bands = ['B2', 'B3', 'B4', 'B8', 'B11', 'B12', 'NDWI', 'MNDWI', 'NDVI', 'BRIGHTNESS', 'SAND_INDEX'];
+
+  // Muestrear puntos de entrenamiento
+  var trainingPoints = composite.select(bands).sampleRegions({
+    collection: training,
+    properties: ['class'],
+    scale: PROCESSING_SCALE,
+    tileScale: 2
+  });
+
+  // Entrenar Random Forest
+  var classifier = ee.Classifier.smileRandomForest({
+    numberOfTrees: 50,
+    variablesPerSplit: null,
+    minLeafPopulation: 1,
+    bagFraction: 0.5,
+    seed: 0
+  }).train({
+    features: trainingPoints,
+    classProperty: 'class',
+    inputProperties: bands
+  });
+
+  return classifier;
+}
+
+// Función para detectar línea de costa
+function detectCoastline(composite, bounds) {
+  var mndwi = composite.select('MNDWI');
+
+  // Threshold para agua (ajustable según región)
+  var waterThreshold = 0.1;
+  var water = mndwi.gt(waterThreshold);
+
+  // Suavizar máscara de agua
+  water = water.focalMode({radius: 2, kernelType: 'circle'});
+
+  // Detectar borde tierra-agua
+  var coastline = water.focalMax({radius: 2})
+    .subtract(water.focalMin({radius: 2}))
+    .gt(0);
+
+  return coastline.rename('coastline');
+}
+
+// Función principal de procesamiento por celda
+function processCell(cellGeometry, classifier) {
+  // Crear compuesto para la celda
+  var composite = createComposite(cellGeometry, '2022-01-01', '2023-12-31');
+
+  // Clasificar imagen
+  var classified = composite.classify(classifier);
+
+  // Detectar línea de costa
+  var coastline = detectCoastline(composite, cellGeometry);
+
+  // Extraer áreas de playa en la costa
+  var beachAreas = classified.eq(1).and(coastline.eq(1));
+
+  // Suavizar resultado
+  beachAreas = beachAreas.focalMode({radius: 1, kernelType: 'circle'});
+
+  // Convertir a vectores con parámetros optimizados
+  var beachVectors = beachAreas.selfMask().reduceToVectors({
+    geometry: cellGeometry,
+    scale: 30,
+    geometryType: 'polygon',
+    eightConnected: false,
+    maxPixels: 5e6,
+    bestEffort: true,
+    tileScale: 8
+  });
+
+  // Calcular métricas y filtrar por tamaño
+  var beachesWithMetrics = beachVectors.map(function(beach) {
+    var area = beach.geometry().area({maxError: 10});
+    var perimeter = beach.geometry().perimeter({maxError: 10});
+
+    // Estimar longitud costera
+    var coastalLength = perimeter.divide(2);
+
+    return beach.set({
+      'area_m2': area,
+      'perimeter_m': perimeter,
+      'coastal_length_m': coastalLength
+    });
+  });
+
+  // Filtrar playas por longitud mínima
+  var filteredBeaches = beachesWithMetrics
+    .filter(ee.Filter.gte('coastal_length_m', MIN_BEACH_LENGTH));
+
+  return filteredBeaches;
+}
+
+// ===== EJECUCIÓN PRINCIPAL =====
+
+print(' Iniciando detección de playas de arena en Chile');
+print('Parámetros:');
+print('- Tamaño de cuadrícula:', GRID_SIZE_KM, 'km');
+print('- Longitud mínima de playa:', MIN_BEACH_LENGTH, 'm');
+print('- Escala de procesamiento:', PROCESSING_SCALE, 'm');
+
+// Crear compuesto nacional para entrenamiento
+print('Entrenando clasificador...');
+var nationalBounds = ee.Geometry.Rectangle([-74, -40, -70, -30]); // Región central para entrenamiento
+var nationalComposite = createComposite(nationalBounds, '2022-01-01', '2023-12-31');
+var classifier = trainClassifier(nationalComposite, trainingData);
+print('Clasificador entrenado');
+
+// Procesar región de prueba primero
+var testBounds = ee.Geometry.Rectangle([-73, -37, -72, -36]); // Región de Concepción
+print('Procesando región de prueba (Concepción)...');
+
+var testResults = processCell(testBounds, classifier);
+
+// Exportar resultados de prueba
+Export.table.toDrive({
+  collection: testResults,
+  description: 'Test_Playas_Concepcion',
+  fileFormat: 'SHP',
+  folder: 'Chile_Playas_GEE',
+  selectors: ['area_m2', 'perimeter_m', 'coastal_length_m']
+});
+
+// ===== VISUALIZACIÓN =====
+Map.setCenter(-72.5, -36.8, 10);
+
+// Mostrar datos de entrenamiento si existen
+if (playasTraining.size().getInfo() > 0) {
+  Map.addLayer(playasTraining, {color: 'yellow'}, 'Playas Training');
+  Map.addLayer(noPlayasTraining, {color: 'red'}, 'No-Playas Training');
+}
+
+// Mostrar compuesto y clasificación
+var testComposite = createComposite(testBounds, '2023-01-01', '2023-12-31');
+Map.addLayer(testComposite, 
+  {bands: ['B4', 'B3', 'B2'], min: 0, max: 0.3, gamma: 1.2}, 
+  'Sentinel-2 Composite');
+
+var testClassification = testComposite.classify(classifier);
+Map.addLayer(testClassification.eq(1).selfMask(), 
+  {palette: ['orange']}, 'Beach Classification Test');
+
+var testCoastline = detectCoastline(testComposite, testBounds);
+Map.addLayer(testCoastline.selfMask(), 
+  {palette: ['blue']}, 'Detected Coastline');
+
+// ===== FUNCIÓN PARA PROCESAMIENTO COMPLETO =====
+
+function processFullCoast() {
+  // Dividir Chile en regiones para procesamiento eficiente
+  var regions = [
+    {name: 'Norte', bounds: ee.Geometry.Rectangle([-71, -17, -68, -26])},
+    {name: 'Centro_Norte', bounds: ee.Geometry.Rectangle([-72, -26, -70, -33])},
+    {name: 'Centro', bounds: ee.Geometry.Rectangle([-73, -33, -71, -38])},
+    {name: 'Centro_Sur', bounds: ee.Geometry.Rectangle([-74, -38, -72, -43])},
+    {name: 'Sur', bounds: ee.Geometry.Rectangle([-75, -43, -72, -50])},
+    {name: 'Austral', bounds: ee.Geometry.Rectangle([-76, -50, -66, -56])}
+  ];
+
+  regions.forEach(function(region) {
+    var regionBeaches = processCell(region.bounds, classifier);
+
+    Export.table.toDrive({
+      collection: regionBeaches,
+      description: 'PlayasChile' + region.name,
+      fileFormat: 'SHP',
+      folder: 'Chile_Playas_GEE_Complete',
+      selectors: ['area_m2', 'perimeter_m', 'coastal_length_m']
+    });
+  });
+}
+
+// Para ejecutar el procesamiento completo, descomenta la siguiente línea:
+processFullCoast();
+
+print('1. Primero verifica los resultados de la región de prueba');
+print('2. Si los resultados son satisfactorios, ejecuta processFullCoast()');
+print('3. Revisa el panel "Tasks" para las tareas de exportación');
+print('4. Los archivos se guardarán en Google Drive');
