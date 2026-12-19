@@ -23,6 +23,15 @@ Atributos disponibles (GeoBeachCL_667.geojson, 667Playas.shp, GeoBeach-CL.xlsx):
 -compacidad: Índice de compacidad geométrica ($\text{Perímetro}^2 / (\text{Área} + 1)$).
 
 
+
+
+Cómo citar
+
+Si utilizas los datos o el código de GeoBeach-CL en tu investigación, por favor cita el repositorio [![DOI](https://zenodo.org/badge/github/1502716713.svg)](https://doi.org/10.5281/zenodo.25416793)
+
+Veloso Valeria, T. (2026). tomasv2-code/GeoBeach-CL: GeoBeach-CL v1.0.0: Inventario de polígonos de arena (n=667) (Version V1.0.0) [Dataset]. Zenodo. https://doi.org/10.5281/zenodo.25416794
+
+
 Licencias
 
 Este proyecto utiliza un esquema estándar de doble licencia para ciencia abierta:
