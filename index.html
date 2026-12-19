@@ -22,7 +22,6 @@
       --text-muted: #94a3b8;
       --accent: #38bdf8;
       --accent-hover: #0ea5e9;
-      --accent-2: #f59e0b;
     }
 
     * {
@@ -144,33 +143,6 @@
       display: inline-flex;
       align-items: center;
       gap: 8px;
-    }
-
-    /* Estadísticas rápidas */
-    .stats-grid {
-      display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 8px;
-      margin-bottom: 14px;
-    }
-
-    .stat-card {
-      background: var(--bg-card);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 10px 12px;
-    }
-
-    .stat-value {
-      font-size: 16px;
-      font-weight: 700;
-      color: #ffffff;
-    }
-
-    .stat-label {
-      font-size: 11px;
-      color: var(--text-muted);
-      margin-top: 2px;
     }
 
     /* Botones de descarga y acciones */
@@ -391,25 +363,6 @@
       Inventario geoespacial de <strong>667 polígonos de playas arenosas</strong> a lo largo de la costa de Chile, obtenido mediante clasificación <em>Random Forest</em> sobre Sentinel-2 en Google Earth Engine y auditoría visual. Haz clic sobre cualquier polígono para inspeccionar sus atributos.
     </p>
 
-    <div class="stats-grid">
-      <div class="stat-card">
-        <div class="stat-value" id="statCount">667</div>
-        <div class="stat-label">Polígonos de playas</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-value" id="statLength">3.888,5 km</div>
-        <div class="stat-label">Longitud estimada</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-value">91,6 %</div>
-        <div class="stat-label">Exactitud Global (OA)</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-value">0,831</div>
-        <div class="stat-label">Índice Kappa (κ)</div>
-      </div>
-    </div>
-
     <div class="section-title">Macro-regiones</div>
     <div class="legend">
       <div class="legend-item"><span class="legend-swatch" style="background:#facc15;"></span>Norte</div>
@@ -422,11 +375,14 @@
 
     <div class="section-title">Descarga del Dataset Completo</div>
     <div class="download-group">
-      <a class="btn-primary" href="data/GeoBeachCL_667.geojson" download="GeoBeachCL_667.geojson">
+      <a class="btn-primary" href="Data/GeoBeachCL_667.geojson" download="GeoBeachCL_667.geojson">
         ⬇ Descargar GeoJSON (667 polígonos)
       </a>
-      <a class="btn-secondary" href="data/GeoBeachCL_667.csv" download="GeoBeachCL_667.csv">
-        ⬇ Descargar Tabla de Atributos (CSV)
+      <a class="btn-secondary" href="Data/GeoBeach-CL.xlsx" download="GeoBeach-CL.xlsx">
+        ⬇ Descargar Tabla de Atributos (XLSX)
+      </a>
+      <a class="btn-secondary" href="https://github.com/tomasv2-code/GeoBeach-CL/tree/main/Data" target="_blank" rel="noopener">
+        ↗ Ver Shapefile y archivos en GitHub
       </a>
       <button id="resetViewBtn" class="btn-secondary" type="button">
         ⌖ Centrar vista en todo Chile
@@ -435,8 +391,7 @@
 
     <div class="footer-note">
       <strong>Licencias:</strong> Datos bajo <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a> · Código bajo licencia MIT.<br />
-      <!-- Reemplaza el enlace siguiente con tu DOI de Zenodo o URL de GitHub cuando los publiques -->
-      <span>Repositorio y scripts GEE disponibles en GitHub / Zenodo.</span>
+      <span>Repositorio y scripts GEE disponibles en <a href="https://github.com/tomasv2-code/GeoBeach-CL" target="_blank" rel="noopener">GitHub</a>.</span>
     </div>
   </aside>
 
@@ -574,16 +529,14 @@
     let geojsonLayer = null;
     let selectedLayer = null;
 
-    fetch('data/GeoBeachCL_667.geojson')
+    fetch('Data/GeoBeachCL_667.geojson')
       .then(response => {
         if (!response.ok) {
-          throw new Error(`HTTP ${response.status} — No se encontró data/GeoBeachCL_667.geojson`);
+          throw new Error(`HTTP ${response.status} — No se encontró Data/GeoBeachCL_667.geojson`);
         }
         return response.json();
       })
       .then(data => {
-        let totalLengthM = 0;
-
         geojsonLayer = L.geoJSON(data, {
           style: styleFeature,
           onEachFeature: (feature, layer) => {
@@ -594,8 +547,6 @@
             const areaM2 = Number(getProp(p, ['area_m2', 'area'], NaN));
             const perimM = Number(getProp(p, ['perim_m', 'perimeter_m'], NaN));
             const compacidad = Number(getProp(p, ['compacidad', 'compactness'], NaN));
-
-            if (Number.isFinite(lengthM)) totalLengthM += lengthM;
 
             // Centroide de respaldo desde la geometría si faltan decimales en el SHP/GeoJSON
             const center = layer.getBounds().getCenter();
@@ -650,14 +601,8 @@
           }
         }).addTo(map);
 
-        // Actualizar estadísticas dinámicamente según el archivo cargado
-        const count = data.features ? data.features.length : 0;
-        document.getElementById('statCount').textContent = count.toLocaleString('es-CL');
-        if (totalLengthM > 0) {
-          document.getElementById('statLength').textContent = `${fmtNum(totalLengthM / 1000, 1)} km`;
-        }
-
         // Ajustar vista inicial a la extensión del catálogo
+        const count = data.features ? data.features.length : 0;
         if (count > 0) {
           map.fitBounds(geojsonLayer.getBounds(), { padding: [24, 24] });
         }
@@ -669,7 +614,7 @@
         statusBanner.innerHTML = `
           <div>
             <strong>No se pudo cargar la capa de playas.</strong><br />
-            Verifica que el archivo <code>data/GeoBeachCL_667.geojson</code> exista en el repositorio y que estés abriendo la página desde <strong>GitHub Pages</strong> o un servidor local (no con doble clic directo).<br />
+            Verifica que el archivo <code>Data/GeoBeachCL_667.geojson</code> exista en el repositorio y que estés abriendo la página desde <strong>GitHub Pages</strong> o un servidor local.<br />
             <small>${err.message}</small>
           </div>
         `;
