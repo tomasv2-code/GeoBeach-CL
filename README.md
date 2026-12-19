@@ -1,8 +1,10 @@
 # GeoBeach-CL
 High-resolution sandy beach polygon inventory (n=667) and GEE Random Forest pipeline for Chile.
 
+
 Visor Web Interactivo (Acceso Abierto):
 https://tomasv2-code.github.io/GeoBeach-CL/
+
 
 Atributos disponibles (GeoBeachCL_667.geojson, 667Playas.shp, GeoBeach-CL.xlsx)
 
